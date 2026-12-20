@@ -711,7 +711,7 @@ def edit_rating(rating_id):
 
     try:
         # Verify ownership before updating
-        existing = get_sb().table('event_ratings').select('user_id').eq('id', rating_id).execute()
+        existing = get_sb().table('ratings').select('user_id').eq('id', rating_id).execute()
         if not existing.data or existing.data[0].get('user_id') != user_id:
             return jsonify({'error': 'Not authorized to edit this rating'}), 403
         update_event_rating(rating_id, hype_rating, review_text)
@@ -1466,7 +1466,7 @@ def admin_analytics():
     total_picks = picks_count if picks_count is not None else len(picks)
 
     def fetch_reviews():
-        res = sb.table('event_ratings').select('id', count='exact').execute()
+        res = sb.table('ratings').select('id', count='exact').execute()
         return res.count if res.count is not None else len(res.data or [])
 
     total_reviews = safe('reviews', fetch_reviews, 0)
@@ -1719,7 +1719,7 @@ def delete_account():
         return jsonify({'error': 'Invalid or expired session'}), 401
 
     try:
-        for table in ['picks', 'ratings', 'event_ratings', 'push_subscriptions', 'follows']:
+        for table in ['picks', 'ratings', 'push_subscriptions', 'follows']:
             try:
                 get_sb().table(table).delete().eq('user_id', user_id).execute()
             except Exception:
