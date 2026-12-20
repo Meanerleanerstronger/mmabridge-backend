@@ -223,6 +223,10 @@ def push_post_event_results(sb):
             ev_dt = datetime.fromisoformat(iso.replace('Z', '+00:00'))
         except Exception:
             continue
+        if ev_dt.tzinfo is None:
+            # events.json isoDate values are naive UTC; comparing them to
+            # the aware window raised TypeError and killed the cron job.
+            ev_dt = ev_dt.replace(tzinfo=timezone.utc)
         if not (window_start <= ev_dt <= window_end):
             continue
 
