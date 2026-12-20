@@ -1417,55 +1417,84 @@ def admin_analytics():
     if not _verify_admin_token(tok):
         return jsonify({'error': 'Unauthorized'}), 401
 
-    try:
-        sb = get_sb()
+    sb = get_sb()
+    if sb is None:
+        # SUPABASE_URL / SUPABASE_SERVICE_KEY missing or client failed to
+        # connect. Say so plainly instead of 500ing on sb.table below.
+        return jsonify({'error': 'Supabase not connected: check SUPABASE_URL and SUPABASE_SERVICE_KEY on Render'}), 503
 
-        # Total users
-        users_res   = sb.table('profiles').select('id, display_name, created_at', count='exact').execute()
-        total_users = users_res.count or len(users_res.data or [])
+    # Each stat is fetched independently: one bad query (e.g. a column that
+    # does not exist on profiles) must not 500 the whole tab. Failures are
+    # reported per-section in `errors` so the cause is visible in the UI.
+    errors = {}
 
-        # Total picks (exclude fotn and dd specials)
-        picks_res   = sb.table('picks').select('user_id, fight_key, created_at', count='exact').neq('fight_key', '__dd__').neq('fight_key', 'fotn').execute()
-        total_picks = picks_res.count or len(picks_res.data or [])
+    def safe(label, fn, default):
+        try:
+            return fn()
+        except Exception as e:
+            print(f'[Analytics] {label} error: {e}')
+            errors[label] = str(e)
+            return default
 
-        # Total reviews
-        reviews_res   = sb.table('event_ratings').select('id', count='exact').execute()
-        total_reviews = reviews_res.count or len(reviews_res.data or [])
+    def fetch_users():
+        # created_at may not exist on profiles (schema drift) — fall back
+        # to the columns we know exist so user counts still load.
+        try:
+            res = sb.table('profiles').select('id, display_name, created_at', count='exact').execute()
+        except Exception:
+            res = sb.table('profiles').select('id, display_name', count='exact').execute()
+        return res
 
-        # Active users this week (picks in last 7 days)
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
-        active_res = sb.table('picks').select('user_id').gte('created_at', cutoff).execute()
-        active_ids = set(r['user_id'] for r in (active_res.data or []))
-        active_week = len(active_ids)
+    users_res = safe('users', fetch_users, None)
+    users = (users_res.data or []) if users_res else []
+    total_users = (users_res.count if users_res and users_res.count is not None else len(users))
 
-        # Recent signups (last 5)
-        recent_users = sorted(
-            (users_res.data or []),
-            key=lambda x: x.get('created_at', ''),
-            reverse=True
-        )[:5]
+    def fetch_picks():
+        # Page past PostgREST's 1000-row default cap so top-pickers and
+        # totals are computed over all picks, not just the first page.
+        rows, page = [], 0
+        while True:
+            res = (sb.table('picks').select('user_id, created_at', count='exact')
+                   .neq('fight_key', '__dd__').neq('fight_key', 'fotn')
+                   .range(page * 1000, page * 1000 + 999).execute())
+            rows.extend(res.data or [])
+            if not res.data or len(res.data) < 1000:
+                return rows, res.count
+            page += 1
 
-        # Top pickers (most picks)
-        from collections import Counter
-        pick_counts = Counter(r['user_id'] for r in (picks_res.data or []))
-        top_picker_ids = [uid for uid, _ in pick_counts.most_common(5)]
-        top_pickers = []
-        for uid in top_picker_ids:
-            profile = next((u for u in (users_res.data or []) if u.get('id') == uid), None)
-            name = (profile or {}).get('display_name') or uid[:8]
-            top_pickers.append({'name': name, 'picks': pick_counts[uid]})
+    picks, picks_count = safe('picks', fetch_picks, ([], None))
+    total_picks = picks_count if picks_count is not None else len(picks)
 
-        return jsonify({
-            'total_users':   total_users,
-            'total_picks':   total_picks,
-            'total_reviews': total_reviews,
-            'active_week':   active_week,
-            'recent_users':  recent_users,
-            'top_pickers':   top_pickers,
-        })
-    except Exception as e:
-        print(f'[Analytics] error: {e}')
-        return jsonify({'error': str(e)}), 500
+    def fetch_reviews():
+        res = sb.table('event_ratings').select('id', count='exact').execute()
+        return res.count if res.count is not None else len(res.data or [])
+
+    total_reviews = safe('reviews', fetch_reviews, 0)
+
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+    active_week = len({r['user_id'] for r in picks
+                       if r.get('user_id') and (r.get('created_at') or '') >= cutoff})
+
+    recent_users = sorted(
+        users, key=lambda x: x.get('created_at') or '', reverse=True)[:5]
+
+    from collections import Counter
+    pick_counts = Counter(r['user_id'] for r in picks if r.get('user_id'))
+    names = {u.get('id'): u.get('display_name') for u in users}
+    top_pickers = [
+        {'name': names.get(uid) or uid[:8], 'picks': n}
+        for uid, n in pick_counts.most_common(5)
+    ]
+
+    return jsonify({
+        'total_users':   total_users,
+        'total_picks':   total_picks,
+        'total_reviews': total_reviews,
+        'active_week':   active_week,
+        'recent_users':  recent_users,
+        'top_pickers':   top_pickers,
+        'errors':        errors,
+    })
 
 
 # ==============================================
