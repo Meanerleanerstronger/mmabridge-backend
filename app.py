@@ -49,8 +49,6 @@ try:
 except ImportError:
     SCRAPER_AVAILABLE = False
 
-# Import chatbot
-from chatbot import chat_with_lucas
 
 # Create Flask app
 ODDS_API_KEY = os.getenv('ODDS_API_KEY', '')
@@ -561,65 +559,6 @@ def search_news():
     except Exception as e:
         print(f"News search error: {e}")
         return jsonify([])
-
-# ==============================================
-# CHAT ROUTE
-# ==============================================
-
-_ALLOWED_PAGE_CONTEXTS = {'general', 'pfp', 'events', 'home', 'lucas', 'widget', 'review'}
-
-@app.route('/api/chat', methods=['POST'])
-@limiter.limit("20 per minute")
-def chat():
-    """Chat with Lucas Bot."""
-    if not request.is_json:
-        return jsonify({'error': 'Content-Type must be application/json'}), 400
-
-    data = request.get_json(silent=True)
-    if not data or not isinstance(data, dict):
-        return jsonify({'error': 'Invalid JSON body'}), 400
-
-    # Validate message
-    raw_message = data.get('message')
-    user_message, err = validate_str(raw_message, 'message', max_len=500, required=True)
-    if err:
-        return jsonify({'error': err}), 400
-
-    # Validate page context
-    page_context = data.get('page', 'general')
-    if not isinstance(page_context, str) or page_context not in _ALLOWED_PAGE_CONTEXTS:
-        page_context = 'general'
-
-    # Validate conversation history — accept up to 20 turns, each role+content string
-    raw_history = data.get('history', [])
-    if not isinstance(raw_history, list):
-        raw_history = []
-    conversation_history = []
-    for item in raw_history[:20]:
-        if not isinstance(item, dict):
-            continue
-        role = item.get('role', '')
-        content = item.get('content', '')
-        if role not in ('user', 'assistant') or not isinstance(content, str):
-            continue
-        conversation_history.append({'role': role, 'content': content[:500]})
-
-    # live_data: accept only if it's a dict with expected keys, ignore otherwise
-    raw_live = data.get('live_data')
-    live_data = None
-    if isinstance(raw_live, dict):
-        live_data = {}
-        if 'events' in raw_live and isinstance(raw_live['events'], list):
-            live_data['events'] = raw_live['events']
-        if 'fighters' in raw_live and isinstance(raw_live['fighters'], (list, dict)):
-            live_data['fighters'] = raw_live['fighters']
-
-    try:
-        response = chat_with_lucas(user_message, conversation_history, page_context, live_data)
-        return jsonify({'response': response, 'success': True})
-    except Exception as e:
-        print(f"Chat error: {e}")
-        return jsonify({'error': 'Failed to get response from Lucas Bot', 'success': False}), 500
 
 # ==============================================
 # RATINGS / REVIEWS ROUTES
@@ -1312,11 +1251,11 @@ def admin_marketing_generate():
         'fight_highlight': 'Share a fight result or moment to spark discussion. Drive fans to leave a review on MMA Bridge.',
         'pick_prediction': 'Tease a fight pick or prediction. Drive fans to the picks page on MMA Bridge.',
         'weekly_recap':   'Recap recent results and leaderboard movement on MMA Bridge. Mention top pickers if relevant.',
-        'platform_cta':   'Promote MMA Bridge (mmabridge.com) — fan picks, leaderboard, fight reviews, Lucas AI chatbot.',
+        'platform_cta':   'Promote MMA Bridge (mmabridge.com) — fan picks, leaderboard, fight reviews.',
     }
 
     system = (
-        "You write social media posts for MMA Bridge (mmabridge.com), an MMA fan platform for fight picks, leaderboards, event reviews, and the Lucas AI chatbot. "
+        "You write social media posts for MMA Bridge (mmabridge.com), an MMA fan platform for fight picks, leaderboards, event reviews. "
         "Voice: sounds like a knowledgeable MMA fan who knows the sport deeply, direct, specific, zero corporate fluff. "
         "NEVER use: em dashes (the punctuation mark, use a period, comma, or regular hyphen instead), emojis, exclamation spam, phrases like 'Don't miss it', 'Get ready', 'Let's go', 'Fire', 'Epic', 'Amazing'. "
         "ALWAYS be specific about the fighters/event mentioned. Include mmabridge.com naturally. "
@@ -1325,7 +1264,11 @@ def admin_marketing_generate():
 
     results = {}
     try:
-        from chatbot import client as _openai_client
+        _api_key = os.environ.get('OPENAI_API_KEY')
+        if not _api_key:
+            return jsonify({'error': 'AI generation is not configured'}), 503
+        from openai import OpenAI
+        _openai_client = OpenAI(api_key=_api_key)
         for platform in platforms:
             rule = PLATFORM_RULES.get(platform)
             if not rule:
@@ -1349,61 +1292,6 @@ def admin_marketing_generate():
         return jsonify({'results': results})
     except Exception as e:
         print(f'[Marketing] generate error: {e}')
-        return jsonify({'error': str(e)}), 500
-
-
-# ==============================================
-# GROUP — LUCAS WEEKLY RECAP
-# ==============================================
-
-@app.route('/api/group/weekly-recap', methods=['POST'])
-@limiter.limit("10 per minute")
-def group_weekly_recap():
-    """Public — a short Lucas-voiced blurb for a group's Group Wall.
-    Client caches the result (keyed by group + most-recent-completed-event)
-    so this only actually gets called once per group per finished event,
-    not on every page load."""
-    data = request.get_json(silent=True) or {}
-    group_name = (data.get('group_name') or 'This group').strip()[:60]
-    event_name = (data.get('event_name') or '').strip()[:120]
-    standings  = data.get('standings') or []
-
-    if not isinstance(standings, list) or not standings:
-        return jsonify({'error': 'standings is required'}), 400
-
-    lines = []
-    for s in standings[:5]:
-        name = str(s.get('name') or '').strip()[:40]
-        pts  = s.get('points')
-        acc  = s.get('accuracy')
-        if name:
-            lines.append(f"{name}: {pts} pts, {acc}% accuracy")
-    context = f"Group: {group_name}\nMost recent event: {event_name or 'season so far'}\nStandings:\n" + "\n".join(lines)
-
-    system = (
-        "You are Lucas, the MMA Bridge AI. Write ONE short, punchy recap sentence (max 2 sentences) "
-        "for a pick'em group's activity feed, summarizing who's leading and any close race. "
-        "Voice: knowledgeable MMA fan, direct, a little playful, zero corporate fluff. "
-        "NEVER use em dashes, emojis, or phrases like 'Let's go'/'Don't miss it'. "
-        "Mention the actual leader's name and their edge over 2nd place if there is one."
-    )
-
-    try:
-        from chatbot import client as _openai_client
-        resp = _openai_client.chat.completions.create(
-            model='gpt-4o-mini',
-            messages=[
-                {'role': 'system', 'content': system},
-                {'role': 'user',   'content': context},
-            ],
-            max_tokens=120,
-            temperature=0.85,
-        )
-        text = resp.choices[0].message.content.strip()
-        text = text.replace('—', ', ').replace('–', '-')
-        return jsonify({'recap': text})
-    except Exception as e:
-        print(f'[GroupRecap] generate error: {e}')
         return jsonify({'error': str(e)}), 500
 
 
@@ -1465,11 +1353,64 @@ def admin_analytics():
     picks, picks_count = safe('picks', fetch_picks, ([], None))
     total_picks = picks_count if picks_count is not None else len(picks)
 
-    def fetch_reviews():
-        res = sb.table('ratings').select('id', count='exact').execute()
-        return res.count if res.count is not None else len(res.data or [])
+    def fetch_ratings():
+        # Full rows (paginated) so we can build time series, top events
+        # and average rating, not just a count.
+        rows, page = [], 0
+        while True:
+            res = (sb.table('ratings')
+                   .select('id, event_id, event_name, hype_rating, created_at', count='exact')
+                   .range(page * 1000, page * 1000 + 999).execute())
+            rows.extend(res.data or [])
+            if not res.data or len(res.data) < 1000:
+                return rows, res.count
+            page += 1
 
-    total_reviews = safe('reviews', fetch_reviews, 0)
+    ratings, ratings_count = safe('reviews', fetch_ratings, ([], None))
+    total_reviews = ratings_count if ratings_count is not None else len(ratings)
+
+    # ── Daily series, last 90 days (frontend slices 7/30/90) ──────────
+    def daily_series(rows, days=90):
+        today = datetime.now(timezone.utc).date()
+        buckets = {(today - timedelta(days=i)).isoformat(): 0 for i in range(days)}
+        for r in rows:
+            day = (r.get('created_at') or '')[:10]
+            if day in buckets:
+                buckets[day] += 1
+        return [{'date': d, 'count': buckets[d]} for d in sorted(buckets)]
+
+    series = {
+        'signups': daily_series(users),
+        'picks':   daily_series(picks),
+        'ratings': daily_series(ratings),
+    }
+
+    # ── Top rated events + average rating ─────────────────────────────
+    from collections import Counter as _Counter
+    _ev_counts = _Counter(r.get('event_id') for r in ratings if r.get('event_id'))
+    _ev_names = {r.get('event_id'): r.get('event_name') for r in ratings}
+    _ev_sums, _ev_ns = {}, {}
+    for r in ratings:
+        if r.get('event_id') and r.get('hype_rating') is not None:
+            _ev_sums[r['event_id']] = _ev_sums.get(r['event_id'], 0) + float(r['hype_rating'])
+            _ev_ns[r['event_id']] = _ev_ns.get(r['event_id'], 0) + 1
+    top_events = [
+        {'event_id': eid, 'name': _ev_names.get(eid) or eid, 'ratings': n,
+         'avg_rating': round(_ev_sums[eid] / _ev_ns[eid], 2) if _ev_ns.get(eid) else None}
+        for eid, n in _ev_counts.most_common(8)
+    ]
+    _all_scores = [float(r['hype_rating']) for r in ratings if r.get('hype_rating') is not None]
+    avg_rating = round(sum(_all_scores) / len(_all_scores), 2) if _all_scores else None
+
+    def fetch_subscribers():
+        # email_subscribers may not exist until the migration is run —
+        # safe() turns that into an errors entry, not a 500.
+        res = sb.table('email_subscribers').select('id, confirmed_at', count='exact').execute()
+        rows = res.data or []
+        return {'total': res.count if res.count is not None else len(rows),
+                'confirmed': sum(1 for r in rows if r.get('confirmed_at'))}
+
+    subscribers = safe('subscribers', fetch_subscribers, {'total': None, 'confirmed': None})
 
     cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
     active_week = len({r['user_id'] for r in picks
@@ -1491,6 +1432,10 @@ def admin_analytics():
         'total_picks':   total_picks,
         'total_reviews': total_reviews,
         'active_week':   active_week,
+        'avg_rating':    avg_rating,
+        'subscribers':   subscribers,
+        'series':        series,
+        'top_events':    top_events,
         'recent_users':  recent_users,
         'top_pickers':   top_pickers,
         'errors':        errors,
@@ -1661,6 +1606,81 @@ def image_proxy():
     resp.headers['Access-Control-Allow-Origin'] = '*'
     resp.headers['Cache-Control'] = 'public, max-age=86400'
     return resp
+
+
+# ==============================================
+# EMAIL CAPTURE (double opt-in)
+# ==============================================
+# Collect now, send later: subscribing only stores the address and sends a
+# confirmation email when MMA_BRIDGE_EMAILS=on (same pause switch as the
+# rest of the email system). No marketing sends happen from this endpoint.
+# Requires the email_subscribers table — see migrations/email_subscribers.sql
+# in the frontend repo / overnight queue. Until the table exists the
+# endpoint returns 503 with a clear message instead of 500ing.
+
+_EMAIL_RE = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
+
+def _confirm_token(email):
+    secret = os.environ.get('RESEND_API_KEY', 'confirm-secret')
+    return _hmac.new(secret.encode(), ('confirm:' + email).encode(),
+                     _hashlib.sha256).hexdigest()[:32]
+
+@app.route('/api/email/subscribe', methods=['POST'])
+@limiter.limit("5 per minute")
+def email_subscribe():
+    data = request.get_json(silent=True) or {}
+    if (data.get('website') or '').strip():
+        return jsonify({'ok': True})  # honeypot: silently drop bots
+    email = (data.get('email') or '').strip().lower()
+    source = (data.get('source') or 'site').strip()[:40]
+    if not _EMAIL_RE.match(email) or len(email) > 254:
+        return jsonify({'error': 'Enter a valid email address.'}), 400
+    sb = get_sb()
+    if sb is None:
+        return jsonify({'error': 'Email signup is not connected yet.'}), 503
+    try:
+        sb.table('email_subscribers').upsert(
+            {'email': email, 'source': source}, on_conflict='email').execute()
+    except Exception as e:
+        print(f'[EmailCapture] subscribe error: {e}')
+        return jsonify({'error': 'Email signup is not set up yet (missing table?).'}), 503
+    # Confirmation email only when email sending is switched on.
+    try:
+        from push_notifications import emails_on
+        resend_key = os.environ.get('RESEND_API_KEY', '')
+        if emails_on() and resend_key:
+            import requests as _req
+            confirm_url = (f'https://mmabridge-backend.onrender.com/api/email/confirm'
+                           f'?email={email}&token={_confirm_token(email)}')
+            _req.post('https://api.resend.com/emails',
+                      headers={'Authorization': f'Bearer {resend_key}',
+                               'Content-Type': 'application/json'},
+                      json={'from': 'MMA Bridge <hello@mmabridge.com>', 'to': [email],
+                            'subject': 'Confirm your MMA Bridge signup',
+                            'html': f'<p>Tap to confirm fight-week picks + rate-the-card '
+                                    f'reminders:</p><p><a href="{confirm_url}">Confirm</a></p>'},
+                      timeout=10)
+    except Exception as e:
+        print(f'[EmailCapture] confirm email error: {e}')
+    return jsonify({'ok': True})
+
+@app.route('/api/email/confirm', methods=['GET'])
+def email_confirm():
+    email = (request.args.get('email') or '').strip().lower()
+    token = request.args.get('token', '')
+    if not email or not _hmac.compare_digest(token, _confirm_token(email)):
+        return 'Invalid confirmation link.', 400
+    sb = get_sb()
+    if sb is None:
+        return 'Email signup is not connected yet.', 503
+    try:
+        sb.table('email_subscribers').update(
+            {'confirmed_at': datetime.now(timezone.utc).isoformat()}
+        ).eq('email', email).execute()
+    except Exception as e:
+        print(f'[EmailCapture] confirm error: {e}')
+        return 'Could not confirm right now — try again later.', 503
+    return redirect('https://mmabridge.com/?subscribed=1')
 
 
 # ==============================================
